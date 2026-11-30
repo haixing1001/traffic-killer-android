@@ -33,6 +33,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class TrafficForegroundService : Service() {
 
@@ -82,6 +83,7 @@ class TrafficForegroundService : Service() {
     private val segmentCursor = AtomicInteger(0)
     private val failedSegmentIndexes = HashSet<Int>()
     private val transientSegmentFailures = HashMap<Int, Int>()
+    private val roundSegmentPayloadBytes = AtomicLong(0L)
     private var lastLiveRefreshAtMs: Long = 0L
 
     override fun onCreate() {
@@ -104,6 +106,7 @@ class TrafficForegroundService : Service() {
                 if (activeRunJob?.isActive == true || activeSession != null) {
                     TrafficEngineStateHolder.archivedTotalBytes = 0L
                     tracker.resetForNewRound()
+                    roundSegmentPayloadBytes.set(0L)
                     val now = System.currentTimeMillis()
                     roundStartMs = now
                     lastSampleBytes = 0L
@@ -188,6 +191,7 @@ class TrafficForegroundService : Service() {
         }
         segmentCursor.set(0)
         lastLiveRefreshAtMs = 0L
+        roundSegmentPayloadBytes.set(0L)
         liveResolver = if (dynamicLive) MiguLiveResolver(client) else null
 
         TrafficEngineStateHolder.update {
@@ -288,10 +292,10 @@ class TrafficForegroundService : Service() {
                         }
                     }
 
-                    val currentRoundBytes = tracker.getRoundConsumedBytes()
-                    if (currentRoundBytes > lastRefreshRoundBytes) {
+                    val currentPayloadBytes = roundSegmentPayloadBytes.get()
+                    if (currentPayloadBytes > lastRefreshRoundBytes) {
                         deadRefreshes = 1
-                        lastRefreshRoundBytes = currentRoundBytes
+                        lastRefreshRoundBytes = currentPayloadBytes
                     } else {
                         deadRefreshes += 1
                     }
@@ -486,15 +490,26 @@ class TrafficForegroundService : Service() {
                     }
 
                     val body = response.body ?: throw IOException("空响应体")
-                    consecutiveErrors.set(0)
-                    if (dynamicLive) {
-                        resetLiveSegmentFailures(liveVersion, segmentIndex)
+                    if (dynamicLive && body.contentType()?.type.equals("text", ignoreCase = true)) {
+                        // Reject HTTP 200 HTML/text error pages from captive portals or CDN edges.
+                        markLiveSegmentFailed(liveVersion, segmentIndex, transientOnly = true)
+                        retryDelayMs = 1_000L
+                        return@use
                     }
+                    consecutiveErrors.set(0)
+                    var segmentReadBytes = 0L
                     body.byteStream().use { stream ->
                         while (runGeneration.get() == myGen && currentCoroutineContext().isActive) {
                             val read = stream.read(buffer)
                             if (read == -1) break
                             tracker.recordAppRead(read)
+                            if (dynamicLive && read > 0) {
+                                if (segmentReadBytes == 0L) {
+                                    resetLiveSegmentFailures(liveVersion, segmentIndex)
+                                }
+                                segmentReadBytes += read.toLong()
+                                roundSegmentPayloadBytes.addAndGet(read.toLong())
+                            }
 
                             val consumed = TrafficEngineStateHolder.archivedTotalBytes + tracker.getRoundConsumedBytes()
                             if (currentLimitBytes > 0L && consumed >= currentLimitBytes) {
@@ -516,6 +531,9 @@ class TrafficForegroundService : Service() {
                         }
                         if (runGeneration.get() != myGen || !currentCoroutineContext().isActive) {
                             call.cancel()
+                        } else if (dynamicLive && segmentReadBytes == 0L) {
+                            markLiveSegmentFailed(liveVersion, segmentIndex, transientOnly = true)
+                            retryDelayMs = 1_000L
                         }
                     }
                 }
@@ -569,6 +587,7 @@ class TrafficForegroundService : Service() {
             failedSegmentIndexes.clear()
             transientSegmentFailures.clear()
         }
+        roundSegmentPayloadBytes.set(0L)
         liveResolver = null
 
         val roundBytes = if (roundStartMs > 0L) tracker.getRoundConsumedBytes() else 0L

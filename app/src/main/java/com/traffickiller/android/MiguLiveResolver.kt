@@ -301,11 +301,12 @@ class MiguLiveResolver(private val client: OkHttpClient) {
 
         val segments = MiguHlsParser.segmentUris(text)
             .map { MiguHlsParser.resolveAgainst(playlistUrl, it) }
-            .take(SEGMENT_CACHE_LIMIT)
         if (segments.isEmpty()) {
             throw IOException("未解析到 ts 分片")
         }
-        val androidSegments = segments.filter { MiguPlayUrlSigner.hasAndroidAppCode(it) }
+        val androidSegments = segments
+            .filter { MiguPlayUrlSigner.hasAndroidAppCode(it) }
+            .take(SEGMENT_CACHE_LIMIT)
         if (androidSegments.isEmpty()) {
             throw IOException("解析到的分片未携带 appCode=miguvideo_android")
         }
