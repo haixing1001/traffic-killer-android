@@ -1,6 +1,7 @@
 package com.traffickiller.android
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Headers
@@ -169,6 +170,15 @@ object MiguPlayUrlSigner {
         return "$rawGslbUrl${sep}ddCalcu=$ddCalcu&sv=10004&ct=android"
     }
 
+    fun hasAndroidAppCode(url: String): Boolean {
+        val uri = try {
+            URI(url.trim())
+        } catch (_: Exception) {
+            return false
+        }
+        return parseQueryParams(uri.rawQuery)["appCode"] == APP_CODE
+    }
+
     private fun parseQueryParams(rawQuery: String?): Map<String, String> {
         if (rawQuery.isNullOrBlank()) return emptyMap()
         val result = LinkedHashMap<String, String>()
@@ -234,9 +244,41 @@ class MiguLiveResolver(private val client: OkHttpClient) {
         } else {
             fetch(providerUrl)
         }
+        resolvePlaylistToSegments(landing.first, landing.second)
+    }
 
-        var playlistUrl = landing.first
-        var text = landing.second
+    /**
+     * Refreshes segment URLs directly from the cached CDN playlist URL (`01.m3u8`, valid 40-60 min)
+     * without hitting `play.miguvideo.com/playurl`, avoiding IP rate limits on live segment rotations.
+     * Falls back to a full [resolve] only when the playlist token expired or yields identical segments.
+     */
+    suspend fun refresh(
+        providerUrl: String,
+        currentPlaylistUrl: String?,
+        previousSegments: List<String>
+    ): MiguLiveResolution = withContext(Dispatchers.IO) {
+        if (!currentPlaylistUrl.isNullOrBlank()) {
+            try {
+                val (finalUrl, text) = fetch(currentPlaylistUrl)
+                val refreshed = resolvePlaylistToSegments(finalUrl, text)
+                if (refreshed.segmentUrls != previousSegments) {
+                    return@withContext refreshed
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Sub-playlist token expired or unreachable; fall back to full resolve.
+            }
+        }
+        resolve(providerUrl)
+    }
+
+    private fun resolvePlaylistToSegments(
+        initialUrl: String,
+        initialText: String
+    ): MiguLiveResolution {
+        var playlistUrl = initialUrl
+        var text = initialText
 
         if (MiguHlsParser.isMasterPlaylist(text)) {
             val variant = MiguHlsParser.firstVariantUri(text)
@@ -253,10 +295,14 @@ class MiguLiveResolver(private val client: OkHttpClient) {
         if (segments.isEmpty()) {
             throw IOException("未解析到 ts 分片")
         }
+        val androidSegments = segments.filter { MiguPlayUrlSigner.hasAndroidAppCode(it) }
+        if (androidSegments.isEmpty()) {
+            throw IOException("解析到的分片未携带 appCode=miguvideo_android")
+        }
 
-        MiguLiveResolution(
+        return MiguLiveResolution(
             playlistUrl = playlistUrl,
-            segmentUrls = segments,
+            segmentUrls = androidSegments,
             resolvedAtMs = System.currentTimeMillis()
         )
     }
@@ -267,7 +313,6 @@ class MiguLiveResolver(private val client: OkHttpClient) {
             .add("AppVersion", MiguPlayUrlSigner.APP_VERSION_8)
             .add("TerminalId", MiguPlayUrlSigner.TERMINAL_ID)
             .add("X-UP-CLIENT-CHANNEL-ID", MiguPlayUrlSigner.CHANNEL_ID)
-            .add("appCode", MiguPlayUrlSigner.APP_CODE)
             .build()
 
         val (_, jsonBody) = fetch(playUrl, playUrlHeaders)
@@ -316,6 +361,7 @@ class MiguLiveResolver(private val client: OkHttpClient) {
         val builder = Request.Builder()
             .url(url)
             .header("User-Agent", PresetNodes.MIGU_VIDEO_USER_AGENT)
+            .header("appCode", MiguPlayUrlSigner.APP_CODE)
             .header("Accept", "*/*")
             .header("Accept-Encoding", "identity")
             .header("Cache-Control", "no-store")
@@ -364,35 +410,30 @@ class MiguLinkCache(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun load(): MiguLiveResolution? {
-        val playlistUrl = prefs.getString(KEY_PLAYLIST, null) ?: return null
-        val segmentsRaw = prefs.getString(KEY_SEGMENTS, null) ?: return null
-        val resolvedAt = prefs.getLong(KEY_RESOLVED_AT, 0L)
-        val segments = segmentsRaw.split('\n').filter { it.isNotBlank() }
+    fun loadFor(providerUrl: String): MiguLiveResolution? {
+        val key = MiguPlayUrlSigner.md5Hex(providerUrl.trim())
+        val playlistUrl = prefs.getString("${KEY_PLAYLIST_PREFIX}$key", null) ?: return null
+        val segmentsRaw = prefs.getString("${KEY_SEGMENTS_PREFIX}$key", null) ?: return null
+        val resolvedAt = prefs.getLong("${KEY_RESOLVED_AT_PREFIX}$key", 0L)
+        val segments = segmentsRaw.split('\n')
+            .filter { it.isNotBlank() && MiguPlayUrlSigner.hasAndroidAppCode(it) }
         if (segments.isEmpty() || resolvedAt <= 0L) return null
         return MiguLiveResolution(playlistUrl, segments, resolvedAt)
     }
 
-    fun loadFor(providerUrl: String): MiguLiveResolution? {
-        val cachedProvider = prefs.getString(KEY_PROVIDER, null)
-        if (cachedProvider != providerUrl) return null
-        return load()
-    }
-
     fun save(providerUrl: String, resolution: MiguLiveResolution) {
+        val key = MiguPlayUrlSigner.md5Hex(providerUrl.trim())
         prefs.edit()
-            .putString(KEY_PROVIDER, providerUrl)
-            .putString(KEY_PLAYLIST, resolution.playlistUrl)
-            .putString(KEY_SEGMENTS, resolution.segmentUrls.joinToString("\n"))
-            .putLong(KEY_RESOLVED_AT, resolution.resolvedAtMs)
+            .putString("${KEY_PLAYLIST_PREFIX}$key", resolution.playlistUrl)
+            .putString("${KEY_SEGMENTS_PREFIX}$key", resolution.segmentUrls.joinToString("\n"))
+            .putLong("${KEY_RESOLVED_AT_PREFIX}$key", resolution.resolvedAtMs)
             .apply()
     }
 
     private companion object {
         const val PREFS_NAME = "migu_live_cache"
-        const val KEY_PROVIDER = "provider"
-        const val KEY_PLAYLIST = "playlist"
-        const val KEY_SEGMENTS = "segments"
-        const val KEY_RESOLVED_AT = "resolved_at"
+        const val KEY_PLAYLIST_PREFIX = "playlist_"
+        const val KEY_SEGMENTS_PREFIX = "segments_"
+        const val KEY_RESOLVED_AT_PREFIX = "resolved_at_"
     }
 }

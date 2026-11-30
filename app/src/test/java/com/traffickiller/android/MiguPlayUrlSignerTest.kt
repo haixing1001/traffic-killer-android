@@ -89,4 +89,31 @@ class MiguPlayUrlSignerTest {
         assertTrue(PresetNodes.isDynamicLiveUrl(PresetNodes.MIGU_LIVE_EXTERNAL_URL))
         assertFalse(PresetNodes.isDynamicLiveUrl("https://img.cmvideo.cn/publish/noms/output/2026/10/09/1O7H81IQNJTSO.gif"))
     }
+
+    @Test
+    fun isMiguVideoHost_matchesMiguDomainsOnly() {
+        assertTrue(PresetNodes.isMiguVideoHost("http://hlsztemgsplive.miguvideo.com:8080/wd_r2/cctv/cctv1hd/600/01.m3u8"))
+        assertTrue(PresetNodes.isMiguVideoHost("https://img.cmvideo.cn/publish/noms/output/2026/10/09/1O7H81IQNJTSO.gif"))
+        assertFalse(PresetNodes.isMiguVideoHost("https://gcache.migu.cn/prod/yingzhirenling.mp4"))
+        assertFalse(PresetNodes.isMiguVideoHost("https://cloudphoneh5.buy.139.com/public-assets/fp.min.js"))
+    }
+
+    @Test
+    fun hasAndroidAppCode_verifiesExactAppCodeParam() {
+        assertTrue(
+            MiguPlayUrlSigner.hasAndroidAppCode(
+                "http://hlsztemgsplive.miguvideo.com:8080/test.ts?a=1&appCode=miguvideo_android&sv=10004"
+            )
+        )
+        assertFalse(
+            MiguPlayUrlSigner.hasAndroidAppCode(
+                "http://hlsztemgsplive.miguvideo.com:8080/test.ts?a=1&appCode=miguvideo_h5&sv=10004"
+            )
+        )
+        assertFalse(
+            MiguPlayUrlSigner.hasAndroidAppCode(
+                "http://hlsztemgsplive.miguvideo.com:8080/test.ts?a=1"
+            )
+        )
+    }
 }

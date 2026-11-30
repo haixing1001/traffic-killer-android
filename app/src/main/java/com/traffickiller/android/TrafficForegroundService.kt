@@ -38,6 +38,7 @@ class TrafficForegroundService : Service() {
 
     private data class LivePlaylistState(
         val version: Long = 0L,
+        val playlistUrl: String = "",
         val segments: List<String> = emptyList(),
         val resolvedAtMs: Long = 0L
     )
@@ -46,6 +47,12 @@ class TrafficForegroundService : Service() {
         val generation: Int,
         val client: OkHttpClient,
         val calls: MutableSet<Call> = ConcurrentHashMap.newKeySet()
+    )
+
+    private data class TeardownStats(
+        val roundBytes: Long,
+        val totalBytes: Long,
+        val elapsedMs: Long
     )
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -93,7 +100,7 @@ class TrafficForegroundService : Service() {
             }
 
             ACTION_RESET_TOTAL -> {
-                if (activeRunJob?.isActive == true) {
+                if (activeRunJob?.isActive == true || activeSession != null) {
                     TrafficEngineStateHolder.archivedTotalBytes = 0L
                     tracker.resetForNewRound()
                     val now = System.currentTimeMillis()
@@ -128,7 +135,16 @@ class TrafficForegroundService : Service() {
         limitBytes: Long,
         isForegroundLaunch: Boolean
     ) {
-        if (activeRunJob?.isActive == true) return
+        // Force-takeover any lingering run and archive its consumed bytes before starting a new one.
+        if (activeRunJob?.isActive == true ||
+            activeSession != null ||
+            TrafficEngineStateHolder.state.value.isRunning
+        ) {
+            val stats = teardownActiveRun()
+            TrafficEngineStateHolder.update {
+                it.copy(isRunning = false, totalBytes = stats.totalBytes, roundBytes = stats.roundBytes)
+            }
+        }
 
         if (!TrafficUnitFormatter.isValidHttpUrl(url)) {
             abortBeforeStart("链接格式无效，请输入有效的 http/https 地址", isForegroundLaunch)
@@ -154,7 +170,6 @@ class TrafficForegroundService : Service() {
         startForegroundCompat(initialNotification)
         acquireWakeLock()
 
-        shutdownSession(activeSession)
         val client = buildHttpClient(myGen)
         val session = RunSession(generation = myGen, client = client)
         activeSession = session
@@ -239,7 +254,7 @@ class TrafficForegroundService : Service() {
             var lastNotifyTime = 0L
             var liveRefreshFailures = 0
             var deadRefreshes = 0
-            var bytesAtFirstDeadRefresh = 0L
+            var lastRefreshRoundBytes = 0L
 
             while (isActive && runGeneration.get() == myGen) {
                 delay(250L)
@@ -248,11 +263,19 @@ class TrafficForegroundService : Service() {
                 if (dynamicLive && liveResolver != null && allLiveSegmentsFailed() &&
                     now - lastLiveRefreshAtMs >= LIVE_REFRESH_MIN_INTERVAL_MS
                 ) {
-                    // All cached first-5 segments failed: fetch a fresh set.
+                    // Refresh via cached CDN sub-playlist first; only fall back to playurl when expired.
                     lastLiveRefreshAtMs = now
+                    val currentSnapshot = liveState
                     try {
-                        applyLiveResolution(url, liveResolver!!.resolve(url))
+                        val refreshed = liveResolver!!.refresh(
+                            providerUrl = url,
+                            currentPlaylistUrl = currentSnapshot.playlistUrl,
+                            previousSegments = currentSnapshot.segments
+                        )
+                        applyLiveResolution(url, refreshed)
                         liveRefreshFailures = 0
+                    } catch (ce: CancellationException) {
+                        throw ce
                     } catch (e: Exception) {
                         liveRefreshFailures += 1
                         if (liveRefreshFailures >= LIVE_MAX_REFRESH_FAILURES) {
@@ -261,13 +284,14 @@ class TrafficForegroundService : Service() {
                         }
                     }
 
-                    deadRefreshes += 1
-                    if (deadRefreshes == 1) {
-                        bytesAtFirstDeadRefresh = tracker.getRoundConsumedBytes()
+                    val currentRoundBytes = tracker.getRoundConsumedBytes()
+                    if (currentRoundBytes > lastRefreshRoundBytes) {
+                        deadRefreshes = 1
+                        lastRefreshRoundBytes = currentRoundBytes
+                    } else {
+                        deadRefreshes += 1
                     }
-                    if (deadRefreshes >= LIVE_MAX_DEAD_REFRESHES &&
-                        tracker.getRoundConsumedBytes() <= bytesAtFirstDeadRefresh
-                    ) {
+                    if (deadRefreshes >= LIVE_MAX_DEAD_REFRESHES) {
                         stopRun("缓存分片已失效且刷新后仍无法下载，已停止", isError = true)
                         break
                     }
@@ -327,6 +351,7 @@ class TrafficForegroundService : Service() {
         synchronized(liveStateLock) {
             liveState = LivePlaylistState(
                 version = liveState.version + 1L,
+                playlistUrl = resolution.playlistUrl,
                 segments = resolution.segmentUrls,
                 resolvedAtMs = resolution.resolvedAtMs
             )
@@ -389,12 +414,15 @@ class TrafficForegroundService : Service() {
                 targetUserAgent = requestUserAgent
             }
 
-            val request = Request.Builder()
+            val requestBuilder = Request.Builder()
                 .url(targetUrl)
                 .header("User-Agent", targetUserAgent)
                 .header("Accept-Encoding", "identity")
                 .header("Cache-Control", "no-store")
-                .build()
+            if (dynamicLive || PresetNodes.isMiguVideoHost(targetUrl)) {
+                requestBuilder.header("appCode", MiguPlayUrlSigner.APP_CODE)
+            }
+            val request = requestBuilder.build()
 
             val call = session.client.newCall(request)
             session.calls.add(call)
@@ -492,13 +520,7 @@ class TrafficForegroundService : Service() {
         }
     }
 
-    private fun stopRun(statusMessage: String, isError: Boolean) {
-        val currentState = TrafficEngineStateHolder.state.value
-        if (!currentState.isRunning && activeRunJob == null && activeSession == null) {
-            stopSelf()
-            return
-        }
-
+    private fun teardownActiveRun(): TeardownStats {
         runGeneration.incrementAndGet()
         activeRunJob?.cancel()
         activeRunJob = null
@@ -520,14 +542,26 @@ class TrafficForegroundService : Service() {
         TrafficEngineStateHolder.archivedTotalBytes = totalBytes
 
         val elapsedMs = if (roundStartMs > 0L) (System.currentTimeMillis() - roundStartMs).coerceAtLeast(1L) else 1L
-        val avgSpeed = (roundBytes * 1000.0) / elapsedMs
         roundStartMs = 0L
+        return TeardownStats(roundBytes = roundBytes, totalBytes = totalBytes, elapsedMs = elapsedMs)
+    }
+
+    private fun stopRun(statusMessage: String, isError: Boolean) {
+        val currentState = TrafficEngineStateHolder.state.value
+        if (!currentState.isRunning && activeRunJob == null && activeSession == null) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+
+        val stats = teardownActiveRun()
+        val avgSpeed = (stats.roundBytes * 1000.0) / stats.elapsedMs
 
         TrafficEngineStateHolder.update {
             it.copy(
                 isRunning = false,
-                totalBytes = totalBytes,
-                roundBytes = roundBytes,
+                totalBytes = stats.totalBytes,
+                roundBytes = stats.roundBytes,
                 speedBytesPerSec = avgSpeed,
                 speedIsAverage = true,
                 activeNetworkLabel = describeActiveNetwork(this),
@@ -678,14 +712,16 @@ class TrafficForegroundService : Service() {
         stopRun("已达到系统前台服务运行时长上限，已自动停止", isError = false)
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopRun("应用已从最近任务移除，已自动停止", isError = false)
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
-        runGeneration.incrementAndGet()
-        activeRunJob?.cancel()
-        activeRunJob = null
-        val sessionToClose = activeSession
-        activeSession = null
-        shutdownSession(sessionToClose)
-        releaseWakeLock()
+        teardownActiveRun()
+        if (TrafficEngineStateHolder.state.value.isRunning) {
+            TrafficEngineStateHolder.update { it.copy(isRunning = false) }
+        }
         serviceScope.cancel()
         super.onDestroy()
     }

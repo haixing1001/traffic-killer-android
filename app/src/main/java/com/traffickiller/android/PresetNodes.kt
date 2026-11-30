@@ -72,18 +72,22 @@ object PresetNodes {
             trimmed.startsWith(MIGU_LIVE_EXTERNAL_PREFIX)
     }
 
+    fun isMiguVideoHost(url: String): Boolean {
+        val host = try {
+            URI(url.trim()).host?.lowercase(Locale.US)
+        } catch (_: Exception) {
+            null
+        }
+        return host != null && miguVideoHostSuffixes.any { host == it || host.endsWith(".$it") }
+    }
+
     fun resolveUserAgent(url: String, defaultUserAgent: String): String {
         val normalizedUrl = url.trim()
         items.firstOrNull { it.url == normalizedUrl && !it.userAgent.isNullOrBlank() }
             ?.userAgent
             ?.let { return it }
 
-        val host = try {
-            URI(normalizedUrl).host?.lowercase(Locale.US)
-        } catch (_: Exception) {
-            null
-        }
-        if (host != null && miguVideoHostSuffixes.any { host == it || host.endsWith(".$it") }) {
+        if (isMiguVideoHost(normalizedUrl)) {
             return MIGU_VIDEO_USER_AGENT
         }
         return defaultUserAgent
