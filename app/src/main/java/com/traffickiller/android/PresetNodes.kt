@@ -44,8 +44,8 @@ object PresetNodes {
             "https://cloud.139.com/cloudimage/dashboard/202604/2039876149437403136.png"
         ),
         PresetNode(
-            "咪咕快游 影之刃零（342MB）",
-            "https://gcache.migu.cn/prod/upload/game_resource/small_screen_file/202610/1410/34/media-file-696ca8be0e3748139e6e6f988447644c/yingzhirenling.mp4"
+            "咪咕快游 海报（401KB）",
+            "https://gcache.migu.cn/prod/upload/game_resource/channel_for_homepage_game2/202409/0417/19/20240904171911890_mgwebp1.png"
         ),
         PresetNode(
             "咪咕快游 Banner（706KB）",
