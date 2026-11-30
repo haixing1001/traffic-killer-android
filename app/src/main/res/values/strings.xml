@@ -3,7 +3,7 @@
     <string name="subtitle">原生客户端模式 · 无跨域限制 · 支持上限刹停</string>
     <string name="label_preset_node">预设测试节点</string>
     <string name="label_target_url">测试地址（支持 http/https 直链）</string>
-    <string name="label_threads">并发线程（1 - 32）</string>
+    <string name="label_threads">并发线程（1 - 5）</string>
     <string name="label_limit_gb">流量上限（GB，留空或 0 表示不限）</string>
     <string name="action_start">开始消耗</string>
     <string name="action_stop">停止</string>

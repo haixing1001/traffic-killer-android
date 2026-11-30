@@ -81,6 +81,7 @@ class TrafficForegroundService : Service() {
     private var liveState = LivePlaylistState()
     private val segmentCursor = AtomicInteger(0)
     private val failedSegmentIndexes = HashSet<Int>()
+    private val transientSegmentFailures = HashMap<Int, Int>()
     private var lastLiveRefreshAtMs: Long = 0L
 
     override fun onCreate() {
@@ -183,6 +184,7 @@ class TrafficForegroundService : Service() {
         synchronized(liveStateLock) {
             liveState = LivePlaylistState()
             failedSegmentIndexes.clear()
+            transientSegmentFailures.clear()
         }
         segmentCursor.set(0)
         lastLiveRefreshAtMs = 0L
@@ -260,17 +262,19 @@ class TrafficForegroundService : Service() {
                 delay(250L)
                 val now = System.currentTimeMillis()
 
+                val refreshCooldownMs = LIVE_REFRESH_MIN_INTERVAL_MS * (1L + liveRefreshFailures).coerceAtMost(6L)
                 if (dynamicLive && liveResolver != null && allLiveSegmentsFailed() &&
-                    now - lastLiveRefreshAtMs >= LIVE_REFRESH_MIN_INTERVAL_MS
+                    now - lastLiveRefreshAtMs >= refreshCooldownMs
                 ) {
-                    // Refresh via cached CDN sub-playlist first; only fall back to playurl when expired.
+                    // Refresh via cached CDN sub-playlist first; escalate to full playurl on repeated errors.
                     lastLiveRefreshAtMs = now
                     val currentSnapshot = liveState
                     try {
                         val refreshed = liveResolver!!.refresh(
                             providerUrl = url,
                             currentPlaylistUrl = currentSnapshot.playlistUrl,
-                            previousSegments = currentSnapshot.segments
+                            previousSegments = currentSnapshot.segments,
+                            forceFullResolve = liveRefreshFailures >= 1
                         )
                         applyLiveResolution(url, refreshed)
                         liveRefreshFailures = 0
@@ -356,6 +360,7 @@ class TrafficForegroundService : Service() {
                 resolvedAtMs = resolution.resolvedAtMs
             )
             failedSegmentIndexes.clear()
+            transientSegmentFailures.clear()
         }
         segmentCursor.set(0)
         if (saveToCache) {
@@ -363,11 +368,28 @@ class TrafficForegroundService : Service() {
         }
     }
 
-    private fun markLiveSegmentFailed(version: Long, segmentIndex: Int) {
+    private fun markLiveSegmentFailed(version: Long, segmentIndex: Int, transientOnly: Boolean = false) {
+        if (segmentIndex < 0) return
+        synchronized(liveStateLock) {
+            if (liveState.version != version) return
+            if (!transientOnly) {
+                failedSegmentIndexes.add(segmentIndex)
+                return
+            }
+            val streak = (transientSegmentFailures[segmentIndex] ?: 0) + 1
+            transientSegmentFailures[segmentIndex] = streak
+            if (streak >= LIVE_SEGMENT_TRANSIENT_THRESHOLD) {
+                failedSegmentIndexes.add(segmentIndex)
+            }
+        }
+    }
+
+    private fun resetLiveSegmentFailures(version: Long, segmentIndex: Int) {
         if (segmentIndex < 0) return
         synchronized(liveStateLock) {
             if (liveState.version == version) {
-                failedSegmentIndexes.add(segmentIndex)
+                transientSegmentFailures.remove(segmentIndex)
+                failedSegmentIndexes.remove(segmentIndex)
             }
         }
     }
@@ -398,6 +420,10 @@ class TrafficForegroundService : Service() {
             val targetUrl: String
             val targetUserAgent: String
             if (dynamicLive) {
+                if (allLiveSegmentsFailed()) {
+                    delay(500L)
+                    continue
+                }
                 val snapshot = liveState
                 val segments = snapshot.segments
                 if (segments.isEmpty()) {
@@ -432,7 +458,7 @@ class TrafficForegroundService : Service() {
                 break
             }
 
-            var retrySoon = false
+            var retryDelayMs = 0L
             try {
                 call.execute().use { response ->
                     if (runGeneration.get() != myGen || !currentCoroutineContext().isActive) {
@@ -441,10 +467,14 @@ class TrafficForegroundService : Service() {
                     }
                     if (!response.isSuccessful) {
                         if (dynamicLive) {
-                            // Live segments rotate away; remember the dead one so the
-                            // monitor loop can refresh the cached set once all are dead.
-                            markLiveSegmentFailed(liveVersion, segmentIndex)
-                            retrySoon = true
+                            val isTransientThrottle =
+                                response.code == 602 || response.code == 429 || response.code >= 500
+                            markLiveSegmentFailed(
+                                liveVersion,
+                                segmentIndex,
+                                transientOnly = isTransientThrottle
+                            )
+                            retryDelayMs = if (isTransientThrottle) 1_000L else 250L
                             return@use
                         }
                         serviceScope.launch {
@@ -457,6 +487,9 @@ class TrafficForegroundService : Service() {
 
                     val body = response.body ?: throw IOException("空响应体")
                     consecutiveErrors.set(0)
+                    if (dynamicLive) {
+                        resetLiveSegmentFailures(liveVersion, segmentIndex)
+                    }
                     body.byteStream().use { stream ->
                         while (runGeneration.get() == myGen && currentCoroutineContext().isActive) {
                             val read = stream.read(buffer)
@@ -495,9 +528,9 @@ class TrafficForegroundService : Service() {
                     return
                 }
                 if (dynamicLive) {
-                    // Segment or edge node failed; mark this segment so refresh can recover if all die.
-                    markLiveSegmentFailed(liveVersion, segmentIndex)
-                    retrySoon = true
+                    // Network/IO hiccup; tolerate brief glitches before forcing playlist refresh.
+                    markLiveSegmentFailed(liveVersion, segmentIndex, transientOnly = true)
+                    retryDelayMs = 800L
                 } else {
                     val errCount = consecutiveErrors.incrementAndGet()
                     if (errCount >= maxErrors) {
@@ -514,8 +547,8 @@ class TrafficForegroundService : Service() {
                 session.calls.remove(call)
             }
 
-            if (retrySoon) {
-                delay(150L)
+            if (retryDelayMs > 0L) {
+                delay(retryDelayMs)
             }
         }
     }
@@ -534,6 +567,7 @@ class TrafficForegroundService : Service() {
         synchronized(liveStateLock) {
             liveState = LivePlaylistState()
             failedSegmentIndexes.clear()
+            transientSegmentFailures.clear()
         }
         liveResolver = null
 
@@ -745,7 +779,10 @@ class TrafficForegroundService : Service() {
         private const val LIVE_REFRESH_MIN_INTERVAL_MS = 5_000L
 
         /** Consecutive resolve errors before giving up. */
-        private const val LIVE_MAX_REFRESH_FAILURES = 3
+        private const val LIVE_MAX_REFRESH_FAILURES = 6
+
+        /** Consecutive transient/602 failures before marking a single live segment failed. */
+        private const val LIVE_SEGMENT_TRANSIENT_THRESHOLD = 3
 
         /** Refresh attempt count after which a still-unusable set aborts the run. */
         private const val LIVE_MAX_DEAD_REFRESHES = 10

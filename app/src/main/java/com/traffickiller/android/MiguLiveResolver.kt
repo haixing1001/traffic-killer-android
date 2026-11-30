@@ -231,6 +231,10 @@ data class MiguLiveResolution(
     val resolvedAtMs: Long
 )
 
+class MiguHttpStatusException(val code: Int, message: String) : IOException(message) {
+    fun isRateLimitOrServerTransient(): Boolean = code == 602 || code == 429 || code >= 500
+}
+
 /**
  * Resolves Migu dynamic targets (live TV pIDs or VOD ProgramIDs) directly through
  * `play.miguvideo.com/playurl/v1` + local `ddCalcu` down to concrete `.ts` segments.
@@ -250,12 +254,14 @@ class MiguLiveResolver(private val client: OkHttpClient) {
     /**
      * Refreshes segment URLs directly from the cached CDN playlist URL (`01.m3u8`, valid 40-60 min)
      * without hitting `play.miguvideo.com/playurl`, avoiding IP rate limits on live segment rotations.
-     * Falls back to a full [resolve] only when the playlist token expired or yields identical segments.
+     * On transient CDN throttle codes (e.g. 602/429/5xx), avoids immediately hitting `playurl`
+     * on the first attempt unless [forceFullResolve] is requested.
      */
     suspend fun refresh(
         providerUrl: String,
         currentPlaylistUrl: String?,
-        previousSegments: List<String>
+        previousSegments: List<String>,
+        forceFullResolve: Boolean = false
     ): MiguLiveResolution = withContext(Dispatchers.IO) {
         if (!currentPlaylistUrl.isNullOrBlank()) {
             try {
@@ -266,6 +272,10 @@ class MiguLiveResolver(private val client: OkHttpClient) {
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (e: MiguHttpStatusException) {
+                if (!forceFullResolve && e.isRateLimitOrServerTransient()) {
+                    throw e
+                }
             } catch (_: Exception) {
                 // Sub-playlist token expired or unreachable; fall back to full resolve.
             }
@@ -374,9 +384,9 @@ class MiguLiveResolver(private val client: OkHttpClient) {
         client.newCall(builder.build()).execute().use { response ->
             if (!response.isSuccessful) {
                 if (response.code == 661) {
-                    throw IOException("gslb 鉴权失败（HTTP 661，ddCalcu 或令牌无效）")
+                    throw MiguHttpStatusException(661, "gslb 鉴权失败（HTTP 661，ddCalcu 或令牌无效）")
                 }
-                throw IOException("HTTP ${response.code}")
+                throw MiguHttpStatusException(response.code, "HTTP ${response.code}")
             }
             val body = response.body ?: throw IOException("空响应体")
             val text = body.string()

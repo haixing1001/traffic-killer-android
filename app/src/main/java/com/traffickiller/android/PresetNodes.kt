@@ -96,7 +96,7 @@ object PresetNodes {
 
 object TrafficUnitFormatter {
     const val MIN_THREADS = 1
-    const val MAX_THREADS = 32
+    const val MAX_THREADS = 5
     const val DEFAULT_THREADS = 4
     const val GIB_BYTES = 1024L * 1024L * 1024L
 

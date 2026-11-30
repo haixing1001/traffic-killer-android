@@ -11,8 +11,9 @@ class TrafficUnitFormatterTest {
     fun parseThreadCount_clampsOutOfRangeValues() {
         assertEquals(TrafficUnitFormatter.DEFAULT_THREADS, TrafficUnitFormatter.parseThreadCount("abc"))
         assertEquals(1, TrafficUnitFormatter.parseThreadCount("0"))
-        assertEquals(32, TrafficUnitFormatter.parseThreadCount("99"))
-        assertEquals(8, TrafficUnitFormatter.parseThreadCount(" 8 "))
+        assertEquals(5, TrafficUnitFormatter.parseThreadCount("99"))
+        assertEquals(5, TrafficUnitFormatter.parseThreadCount(" 8 "))
+        assertEquals(3, TrafficUnitFormatter.parseThreadCount(" 3 "))
     }
 
     @Test
