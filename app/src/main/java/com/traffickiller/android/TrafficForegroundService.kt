@@ -21,12 +21,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -39,13 +42,20 @@ class TrafficForegroundService : Service() {
         val resolvedAtMs: Long = 0L
     )
 
+    private class RunSession(
+        val generation: Int,
+        val client: OkHttpClient,
+        val calls: MutableSet<Call> = ConcurrentHashMap.newKeySet()
+    )
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val tracker = TrafficStatsTracker()
     private lateinit var notificationManager: NotificationManager
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var activeRunJob: Job? = null
-    private var activeClient: OkHttpClient? = null
+    private var activeSession: RunSession? = null
     private var roundStartMs: Long = 0L
     @Volatile
     private var lastSampleBytes: Long = 0L
@@ -144,8 +154,10 @@ class TrafficForegroundService : Service() {
         startForegroundCompat(initialNotification)
         acquireWakeLock()
 
-        val client = buildHttpClient()
-        activeClient = client
+        shutdownSession(activeSession)
+        val client = buildHttpClient(myGen)
+        val session = RunSession(generation = myGen, client = client)
+        activeSession = session
         tracker.resetForNewRound()
         val nowStart = System.currentTimeMillis()
         roundStartMs = nowStart
@@ -185,7 +197,9 @@ class TrafficForegroundService : Service() {
                     try {
                         applyLiveResolution(url, liveResolver!!.resolve(url))
                     } catch (e: Exception) {
-                        stopRun("获取直播地址失败：${e.message ?: "网络错误"}", isError = true)
+                        if (runGeneration.get() == myGen) {
+                            stopRun("获取直播地址失败：${e.message ?: "网络错误"}", isError = true)
+                        }
                         return@launch
                     }
                 }
@@ -212,7 +226,7 @@ class TrafficForegroundService : Service() {
                 launch(Dispatchers.IO) {
                     runWorkerLoop(
                         url = url,
-                        client = client,
+                        session = session,
                         myGen = myGen,
                         consecutiveErrors = consecutiveErrors,
                         maxErrors = maxErrors,
@@ -339,7 +353,7 @@ class TrafficForegroundService : Service() {
 
     private suspend fun runWorkerLoop(
         url: String,
-        client: OkHttpClient,
+        session: RunSession,
         myGen: Int,
         consecutiveErrors: AtomicInteger,
         maxErrors: Int,
@@ -348,7 +362,7 @@ class TrafficForegroundService : Service() {
         val buffer = ByteArray(32 * 1024)
         val requestUserAgent = PresetNodes.resolveUserAgent(url, USER_AGENT)
 
-        while (runGeneration.get() == myGen) {
+        while (runGeneration.get() == myGen && currentCoroutineContext().isActive) {
             val totalNow = TrafficEngineStateHolder.archivedTotalBytes + tracker.getRoundConsumedBytes()
             if (currentLimitBytes > 0L && totalNow >= currentLimitBytes) {
                 break
@@ -382,10 +396,21 @@ class TrafficForegroundService : Service() {
                 .header("Cache-Control", "no-store")
                 .build()
 
-            val call = client.newCall(request)
+            val call = session.client.newCall(request)
+            session.calls.add(call)
+            if (runGeneration.get() != myGen || !currentCoroutineContext().isActive) {
+                call.cancel()
+                session.calls.remove(call)
+                break
+            }
+
             var retrySoon = false
             try {
                 call.execute().use { response ->
+                    if (runGeneration.get() != myGen || !currentCoroutineContext().isActive) {
+                        call.cancel()
+                        return
+                    }
                     if (!response.isSuccessful) {
                         if (dynamicLive) {
                             // Live segments rotate away; remember the dead one so the
@@ -405,13 +430,16 @@ class TrafficForegroundService : Service() {
                     val body = response.body ?: throw IOException("空响应体")
                     consecutiveErrors.set(0)
                     body.byteStream().use { stream ->
-                        while (runGeneration.get() == myGen) {
+                        while (runGeneration.get() == myGen && currentCoroutineContext().isActive) {
                             val read = stream.read(buffer)
                             if (read == -1) break
                             tracker.recordAppRead(read)
 
                             val consumed = TrafficEngineStateHolder.archivedTotalBytes + tracker.getRoundConsumedBytes()
                             if (currentLimitBytes > 0L && consumed >= currentLimitBytes) {
+                                // Cancel the socket before exiting `use` so OkHttp closes immediately
+                                // instead of draining buffered bytes on `ResponseBody.close()`.
+                                call.cancel()
                                 if (limitStopTriggered.compareAndSet(false, true)) {
                                     serviceScope.launch {
                                         if (runGeneration.get() == myGen) {
@@ -425,12 +453,19 @@ class TrafficForegroundService : Service() {
                                 return
                             }
                         }
+                        if (runGeneration.get() != myGen || !currentCoroutineContext().isActive) {
+                            call.cancel()
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
+                call.cancel()
                 throw ce
             } catch (e: Exception) {
-                if (runGeneration.get() != myGen) return
+                if (runGeneration.get() != myGen || !currentCoroutineContext().isActive) {
+                    call.cancel()
+                    return
+                }
                 if (dynamicLive) {
                     // Segment or edge node failed; mark this segment so refresh can recover if all die.
                     markLiveSegmentFailed(liveVersion, segmentIndex)
@@ -447,6 +482,8 @@ class TrafficForegroundService : Service() {
                     }
                     delay((1_000L + errCount * 400L).coerceAtMost(5_000L))
                 }
+            } finally {
+                session.calls.remove(call)
             }
 
             if (retrySoon) {
@@ -457,7 +494,7 @@ class TrafficForegroundService : Service() {
 
     private fun stopRun(statusMessage: String, isError: Boolean) {
         val currentState = TrafficEngineStateHolder.state.value
-        if (!currentState.isRunning && activeRunJob == null) {
+        if (!currentState.isRunning && activeRunJob == null && activeSession == null) {
             stopSelf()
             return
         }
@@ -466,8 +503,9 @@ class TrafficForegroundService : Service() {
         activeRunJob?.cancel()
         activeRunJob = null
 
-        activeClient?.dispatcher?.cancelAll()
-        activeClient = null
+        val sessionToClose = activeSession
+        activeSession = null
+        shutdownSession(sessionToClose)
         releaseWakeLock()
 
         dynamicLive = false
@@ -519,14 +557,32 @@ class TrafficForegroundService : Service() {
         stopSelf()
     }
 
-    private fun buildHttpClient(): OkHttpClient {
+    private fun buildHttpClient(myGen: Int): OkHttpClient {
         return OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)
+            .addInterceptor { chain ->
+                if (runGeneration.get() != myGen) {
+                    throw IOException("Run stopped")
+                }
+                chain.proceed(chain.request())
+            }
             .build()
+    }
+
+    private fun shutdownSession(session: RunSession?) {
+        if (session == null) return
+        val calls = session.calls.toList()
+        session.calls.clear()
+        cleanupScope.launch {
+            calls.forEach { runCatching { it.cancel() } }
+            runCatching { session.client.dispatcher.cancelAll() }
+            runCatching { session.client.connectionPool.evictAll() }
+            runCatching { session.client.dispatcher.executorService.shutdownNow() }
+        }
     }
 
     private fun startForegroundCompat(notification: Notification) {
@@ -625,7 +681,10 @@ class TrafficForegroundService : Service() {
     override fun onDestroy() {
         runGeneration.incrementAndGet()
         activeRunJob?.cancel()
-        activeClient?.dispatcher?.cancelAll()
+        activeRunJob = null
+        val sessionToClose = activeSession
+        activeSession = null
+        shutdownSession(sessionToClose)
         releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()
