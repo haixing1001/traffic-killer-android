@@ -32,8 +32,12 @@ object PresetNodes {
     val items: List<PresetNode> = listOf(
         PresetNode("自定义链接", ""),
         PresetNode(
-            "移动云手机 H5 JS（1.12MB）",
-            "https://cloudphoneh5.buy.139.com/js/chunk-vendors.47eadd9a.js"
+            "移动云手机 H5 JS（326KB）",
+            "https://cloudphoneh5.buy.139.com/public-assets/fp.min.js"
+        ),
+        PresetNode(
+            "移动云手机 引导图（729KB）",
+            "https://cloudphoneh5.buy.139.com/img/guide_buy_bg-XxZHjiAP.png"
         ),
         PresetNode(
             "移动云手机 Banner（392KB）",
