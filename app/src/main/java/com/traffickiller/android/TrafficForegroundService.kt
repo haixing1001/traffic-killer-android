@@ -261,6 +261,9 @@ class TrafficForegroundService : Service() {
             var liveRefreshFailures = 0
             var deadRefreshes = 0
             var lastRefreshRoundBytes = 0L
+            val speedSamples = ArrayDeque<Pair<Long, Long>>().apply {
+                addLast(lastSampleTime to 0L)
+            }
 
             while (isActive && runGeneration.get() == myGen) {
                 delay(250L)
@@ -318,9 +321,23 @@ class TrafficForegroundService : Service() {
                     break
                 }
 
+                if (speedSamples.isNotEmpty() && roundBytes < speedSamples.last().second) {
+                    speedSamples.clear()
+                }
+                speedSamples.addLast(now to roundBytes)
+                while (speedSamples.size > 2 && now - speedSamples[1].first >= SPEED_WINDOW_MS) {
+                    speedSamples.removeFirst()
+                }
+
                 val dtMs = (now - lastSampleTime).coerceAtLeast(1L)
                 val speed = if (dtMs >= 500L) {
-                    val s = ((roundBytes - lastSampleBytes).coerceAtLeast(0L) * 1000.0) / dtMs
+                    val oldest = speedSamples.first()
+                    val spanMs = (now - oldest.first).coerceAtLeast(1L)
+                    val s = if (spanMs >= 250L) {
+                        ((roundBytes - oldest.second).coerceAtLeast(0L) * 1000.0) / spanMs
+                    } else {
+                        TrafficEngineStateHolder.state.value.speedBytesPerSec
+                    }
                     lastSampleBytes = roundBytes
                     lastSampleTime = now
                     s
@@ -793,6 +810,9 @@ class TrafficForegroundService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
+        /** Sliding window duration for real-time speed smoothing across TrafficStats batch intervals. */
+        private const val SPEED_WINDOW_MS = 1_500L
 
         /** Minimum gap between two re-resolves after the cached segments all died. */
         private const val LIVE_REFRESH_MIN_INTERVAL_MS = 5_000L

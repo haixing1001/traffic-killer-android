@@ -31,12 +31,15 @@ class TrafficStatsTracker {
     }
 
     fun getRoundConsumedBytes(): Long {
+        val appBytes = appReadBytes.get()
         val base = baselineUidBytes
         val current = readUidTotalBytes()
         if (base >= 0L && current >= base) {
-            return current - base
+            // On Android 14/15 TrafficStats UID counters are batched/cached for ~1-2s;
+            // floor with real-time appReadBytes so progress and speed stay smooth.
+            return maxOf(current - base, appBytes)
         }
-        return appReadBytes.get()
+        return appBytes
     }
 
     private fun readUidTotalBytes(): Long {
